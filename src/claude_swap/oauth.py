@@ -400,6 +400,12 @@ def fresh_reset_strings(window: dict) -> tuple[str, str] | None:
     return None
 
 
+# Set only by the one-shot ``cswap resets`` process: every usage fetch then
+# also asks for the limit-reset offers (``cedar_ember``). The server answers
+# them only to Claude Code's client identity, so the request carries it.
+WANT_RESETS = False
+
+
 def request_usage_data(access_token: str) -> dict:
     """Request raw utilization data from the Anthropic usage API."""
     url = "https://api.anthropic.com/api/oauth/usage"
@@ -408,6 +414,13 @@ def request_usage_data(access_token: str) -> dict:
         "anthropic-beta": OAUTH_BETA_HEADER,
         "User-Agent": "claude-swap/1.0",
     }
+    if WANT_RESETS:
+        url += "?cedar_ember=1&skip_spend=1"
+        headers.update({
+            "User-Agent": "claude-cli/2.1.332 (external, cli)",
+            "x-app": "cli",
+            "Content-Type": "application/json",
+        })
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode())
@@ -538,7 +551,36 @@ def build_usage_result(data: dict) -> dict | None:
         if scoped:
             result["scoped"] = scoped
 
+    ce = data.get("cedar_ember")
+    if isinstance(ce, dict):
+        result["resets"] = _compact_resets(ce)
+
     return result if result else None
+
+
+def _compact_resets(ce: dict) -> dict:
+    """The limit-reset offers in ``cswap resets`` form. Malformed grants are
+    skipped; never raises."""
+    grants = []
+    for g in ce.get("grants") if isinstance(ce.get("grants"), list) else []:
+        if not isinstance(g, dict) or not isinstance(g.get("id"), str):
+            continue
+        grants.append({
+            "id": g["id"],
+            "label": g.get("label"),
+            "type": g.get("type"),
+            "left": g.get("resets_left"),
+            "total": g.get("resets_total"),
+            "endsAt": g.get("ends_at"),
+            "usableNow": g.get("usable_now"),
+            "clears": g.get("clears") if isinstance(g.get("clears"), list) else [],
+            "givesBackWeekly": g.get("gives_back_weekly"),
+        })
+    return {
+        "eligible": ce.get("eligible"),
+        "ineligibleReason": ce.get("ineligible_reason"),
+        "grants": grants,
+    }
 
 
 # Label of the 5-hour window as ``relevant_windows`` reports it. The only

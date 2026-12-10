@@ -7,8 +7,9 @@ import json
 import math
 import os
 import sys
+from datetime import datetime, timezone
 
-from claude_swap import __version__, paths, printer
+from claude_swap import __version__, oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import ACCOUNT_THRESHOLD_MAX, ACCOUNT_THRESHOLD_MIN
@@ -401,6 +402,69 @@ def _unclaimed_command(argv: list[str]) -> None:
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}")
         sys.exit(130)
+
+
+def _resets_command(argv: list[str]) -> None:
+    """Handle `cswap resets [--json]` — each account's limit-reset offers.
+
+    One usage fetch per account through the normal fetch path (token refresh,
+    locks), with ``oauth.WANT_RESETS`` set so the request asks for the offers
+    under Claude Code's client identity. ``--json`` prints one object on
+    stdout; an account whose fetch failed carries its error kind.
+    """
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} resets",
+        description="Show each account's limit-reset offers (Claude Code's /limit-reset).",
+    )
+    parser.add_argument("--json", action="store_true", help="Print one JSON object")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        infos = switcher._build_accounts_info()
+        oauth.WANT_RESETS = True
+        records = switcher._run_usage_fetches(infos)
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+        sys.exit(130)
+
+    accounts = []
+    for info in sorted(infos, key=lambda i: i[0]):
+        rec = records.get(str(info[0]))
+        err = (rec.error or rec.sentinel) if rec else "no-result"
+        resets = (rec.usage or {}).get("resets") if rec and not err else None
+        accounts.append({
+            "number": info[0],
+            "email": info[1],
+            "error": err,
+            "eligible": resets.get("eligible") if resets else None,
+            "ineligibleReason": resets.get("ineligibleReason") if resets else None,
+            "grants": resets.get("grants", []) if resets else [],
+        })
+
+    if args.json:
+        checked = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        print(json.dumps({"schemaVersion": 1, "checkedAt": checked, "accounts": accounts}))
+        return
+    for a in accounts:
+        if a["error"]:
+            state = f"error {a['error']}"
+        elif a["eligible"] is None:
+            state = "no reset data"
+        elif not a["eligible"]:
+            state = f"not eligible ({a['ineligibleReason']})"
+        else:
+            state = "; ".join(
+                f"{g['label']}: {g['left']}/{g['total']} left, ends {str(g['endsAt'])[:10]}"
+                + (", usable now" if g["usableNow"] else "")
+                for g in a["grants"]
+            ) or "eligible, no grants"
+        print(f"#{a['number']} {a['email']}: {state}")
 
 
 def _swap_command(argv: list[str]) -> None:
@@ -1230,6 +1294,9 @@ def main() -> None:
     if argv and argv[0] == "threshold":
         _threshold_command(argv[1:])
         return
+    if argv and argv[0] == "resets":
+        _resets_command(argv[1:])
+        return
     if argv and argv[0] == "swap":
         _swap_command(argv[1:])
         return
@@ -1280,6 +1347,7 @@ Commands:
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
+  %(prog)s resets [--json]            show each account's limit-reset offers
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
