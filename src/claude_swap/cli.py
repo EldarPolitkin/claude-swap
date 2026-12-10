@@ -6,11 +6,13 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
+import uuid
 from datetime import datetime, timezone
 
 from claude_swap import __version__, oauth, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import AccountNotFoundError, ClaudeSwitchError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import ACCOUNT_THRESHOLD_MAX, ACCOUNT_THRESHOLD_MIN
 from claude_swap.printer import (
@@ -465,6 +467,103 @@ def _resets_command(argv: list[str]) -> None:
                 for g in a["grants"]
             ) or "eligible, no grants"
         print(f"#{a['number']} {a['email']}: {state}")
+
+
+_GRANT_ID_RE = re.compile(r"[a-z0-9_-]{1,40}")
+
+
+def _reset_command(argv: list[str]) -> None:
+    """Handle `cswap reset NUM|EMAIL|ALIAS GRANT_ID [--json]` — spend one
+    free limit reset.
+
+    Same guard as Claude Code's /limit-reset: a resets read for this one
+    account (the normal fetch path, so its token is refreshed or read-only by
+    the usual rules) must offer the grant with resets left and usable now,
+    or nothing is sent. The POST goes once, with one fresh request id, and
+    with the token that read used. Exit 0 only on a 2xx answer.
+    """
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} reset",
+        description="Spend one free limit reset (Claude Code's /limit-reset). "
+        "This uses up a reset and cannot be undone.",
+    )
+    parser.add_argument("account", help="Account number, email or alias")
+    parser.add_argument("grant_id", help="Grant id, from `cswap resets`")
+    parser.add_argument("--json", action="store_true", help="Print one JSON object")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    out: dict = {
+        "schemaVersion": 1, "account": None, "grantId": args.grant_id, "error": None,
+        "result": None, "reason": None, "resetsLeft": None, "cleared": [],
+        "weeklyResetsAt": None,
+    }
+
+    def finish(code: int) -> None:
+        if args.json:
+            print(json.dumps(out))
+        elif out["error"]:
+            print(f"Reset not done for #{out['account'] or args.account} "
+                  f"({args.grant_id}): {out['error']}")
+        else:
+            print(f"Reset #{out['account']} ({args.grant_id}): {out['result']}"
+                  + (f" ({out['reason']})" if out["reason"] else "")
+                  + f", {out['resetsLeft']} left, cleared {', '.join(out['cleared']) or '-'}")
+        sys.exit(code)
+
+    if not _GRANT_ID_RE.fullmatch(args.grant_id):
+        out["error"] = "bad-grant-id"
+        finish(2)
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        try:
+            num = switcher.resolve_account(args.account)[0]
+        except AccountNotFoundError:
+            out["error"] = "unknown-account"
+            finish(1)
+        info = next((i for i in switcher._build_accounts_info() if str(i[0]) == num), None)
+        if info is None or not info[3]:
+            out["error"] = "unknown-account" if info is None else "no-org"
+            finish(1)
+        out["account"] = info[0]
+        oauth.WANT_RESETS = True
+        oauth.LAST_RESETS_TOKEN = None
+        rec = switcher._run_usage_fetches([info]).get(num)
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        out["error"] = "error"
+        finish(1)
+
+    err = (rec.error or rec.sentinel) if rec else "no-result"
+    if err:
+        out["error"] = err
+        finish(1)
+    grants = ((rec.usage or {}).get("resets") or {}).get("grants", [])
+    grant = next((g for g in grants if g["id"] == args.grant_id), None)
+    left = grant.get("left") if grant else None
+    if not (isinstance(left, int) and left > 0 and grant.get("usableNow") is True):
+        out["error"] = "not-offered"
+        finish(1)
+    if not oauth.LAST_RESETS_TOKEN:
+        out["error"] = "no-token"
+        finish(1)
+
+    err, body = oauth.post_limit_reset(
+        oauth.LAST_RESETS_TOKEN, info[3], args.grant_id, uuid.uuid4().hex
+    )
+    if err:
+        out["error"] = err
+        finish(1)
+    out.update(
+        result=body.get("result"),
+        reason=body.get("reason"),
+        resetsLeft=body.get("resets_left"),
+        cleared=body.get("cleared") if isinstance(body.get("cleared"), list) else [],
+        weeklyResetsAt=body.get("weekly_resets_at"),
+    )
+    finish(0)
 
 
 def _swap_command(argv: list[str]) -> None:
@@ -1294,6 +1393,9 @@ def main() -> None:
     if argv and argv[0] == "threshold":
         _threshold_command(argv[1:])
         return
+    if argv and argv[0] == "reset":
+        _reset_command(argv[1:])
+        return  # only reachable in tests where sys.exit is mocked
     if argv and argv[0] == "resets":
         _resets_command(argv[1:])
         return
@@ -1348,6 +1450,7 @@ Commands:
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s resets [--json]            show each account's limit-reset offers
+  %(prog)s reset <num|email> <grant>  spend one limit reset (cannot be undone)
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)

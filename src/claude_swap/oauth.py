@@ -7,6 +7,7 @@ import json
 import logging
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -404,10 +405,22 @@ def fresh_reset_strings(window: dict) -> tuple[str, str] | None:
 # also asks for the limit-reset offers (``cedar_ember``). The server answers
 # them only to Claude Code's client identity, so the request carries it.
 WANT_RESETS = False
+# The access token of the last resets read that got an answer. ``cswap reset``
+# fetches one account in resets mode and spends with this token, so the POST
+# uses exactly the credential the normal fetch path chose (refreshed under its
+# locks, or a live session's copy read-only) and no second credential path.
+LAST_RESETS_TOKEN: str | None = None
+
+_CLI_IDENTITY_HEADERS = {
+    "User-Agent": "claude-cli/2.1.332 (external, cli)",
+    "x-app": "cli",
+    "Content-Type": "application/json",
+}
 
 
 def request_usage_data(access_token: str) -> dict:
     """Request raw utilization data from the Anthropic usage API."""
+    global LAST_RESETS_TOKEN
     url = "https://api.anthropic.com/api/oauth/usage"
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -416,14 +429,46 @@ def request_usage_data(access_token: str) -> dict:
     }
     if WANT_RESETS:
         url += "?cedar_ember=1&skip_spend=1"
-        headers.update({
-            "User-Agent": "claude-cli/2.1.332 (external, cli)",
-            "x-app": "cli",
-            "Content-Type": "application/json",
-        })
+        headers.update(_CLI_IDENTITY_HEADERS)
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=5) as resp:
-        return json.loads(resp.read().decode())
+        data = json.loads(resp.read().decode())
+    if WANT_RESETS:
+        LAST_RESETS_TOKEN = access_token
+    return data
+
+
+def post_limit_reset(
+    access_token: str, org_uuid: str, grant_id: str, request_id: str
+) -> tuple[str | None, dict | None]:
+    """Spend one limit reset (Claude Code's /limit-reset). One attempt, no
+    retry: every accepted call spends a reset. Returns ``(error_kind, body)``;
+    never raises."""
+    url = (
+        "https://api.anthropic.com/api/organizations/"
+        f"{urllib.parse.quote(org_uuid, safe='')}/reset_rate_limits"
+    )
+    body = {"program": "cedar_ember", "grant_id": grant_id, "request_id": request_id}
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "anthropic-beta": OAUTH_BETA_HEADER,
+        **_CLI_IDENTITY_HEADERS,
+    }
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(), headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            answer = json.loads(resp.read().decode())
+    except Exception as e:
+        kind, _ = _classify_usage_error(e)
+        if kind in ("http-401", "http-403"):
+            kind = "auth_error"
+        _logger.warning("Limit reset failed: %s", kind)
+        return kind, None
+    if not isinstance(answer, dict):
+        return "bad-response", None
+    return None, answer
 
 
 def _classify_usage_error(e: Exception) -> tuple[str, float | None]:
