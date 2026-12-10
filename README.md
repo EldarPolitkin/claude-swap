@@ -205,6 +205,7 @@ cswap move 2 1                  # Assign an account to a slot (relocates to an e
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `cswap add`)
 cswap resets [--json]           # Each account's limit-reset offers (/limit-reset), read with Claude Code's client identity
+cswap reset 3 GRANT_ID [--json]  # WARNING: spends one limit reset (cannot be undone); only if `cswap resets` shows it usable now
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap watch                     # Dashboard, opened on the live watch page
 cswap upgrade                   # Upgrade claude-swap to the latest version
